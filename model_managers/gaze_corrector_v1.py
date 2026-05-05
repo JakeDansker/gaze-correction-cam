@@ -25,6 +25,7 @@ from model_managers.user_settings_db import UserSettingsDB
 @dataclass
 class GazeWarpModelConfig:
     """Hyperparameters for the gaze warp model."""
+
     height: int = 48
     width: int = 64
     encoded_angle_dim: int = 16
@@ -33,53 +34,59 @@ class GazeWarpModelConfig:
 @dataclass
 class GazeModelConfig:
     """Configuration for the gaze correction model."""
-    
+
     model_dir: str = "./weights/warping_model/flx/12/"
     eye_input_size: tuple[int, int] = (48, 64)  # (height, width)
     ef_dim: int = 12
     channel: int = 3
     gaze_warp_model: GazeWarpModelConfig = None
-    
+
     def __post_init__(self):
         if self.gaze_warp_model is None:
             self.gaze_warp_model = GazeWarpModelConfig()
         elif isinstance(self.gaze_warp_model, dict):
             self.gaze_warp_model = GazeWarpModelConfig(**self.gaze_warp_model)
-    
+
     @classmethod
     def from_yaml(cls, yaml_path: str) -> "GazeModelConfig":
         """Load configuration from YAML file."""
-        with open(yaml_path, 'r') as f:
+        with open(yaml_path, "r") as f:
             data = yaml.safe_load(f)
-        
+
         # Convert eye_input_size from list to tuple
-        if 'eye_input_size' in data and isinstance(data['eye_input_size'], list):
-            data['eye_input_size'] = tuple(data['eye_input_size'])
-        
+        if "eye_input_size" in data and isinstance(data["eye_input_size"], list):
+            data["eye_input_size"] = tuple(data["eye_input_size"])
+
         return cls(**data)
 
 
 @dataclass
 class CameraUserSetting:
     """User-adjustable camera and screen geometry settings."""
-    
+
     focal_length: float = 650.0
     ipd: float = 6.3  # Inter-pupillary distance in cm
-    camera_offset: tuple[float, float, float] = (0, -21, -1)  # relative to screen center
-    
+    camera_offset: tuple[float, float, float] = (
+        0,
+        -21,
+        -1,
+    )  # relative to screen center
+    eye_movement_strength: float = 2.2  # reading-assist multiplier
+
     def to_dict(self) -> dict:
         """Convert to dictionary for database storage."""
         return {
-            'focal_length': self.focal_length,
-            'ipd': self.ipd,
-            'camera_offset': list(self.camera_offset),
+            "focal_length": self.focal_length,
+            "ipd": self.ipd,
+            "camera_offset": list(self.camera_offset),
+            "eye_movement_strength": self.eye_movement_strength,
         }
-    
+
     @classmethod
     def from_dict(cls, data: dict) -> "CameraUserSetting":
         """Load from dictionary."""
-        if 'camera_offset' in data and isinstance(data['camera_offset'], list):
-            data['camera_offset'] = tuple(data['camera_offset'])
+        if "camera_offset" in data and isinstance(data["camera_offset"], list):
+            data["camera_offset"] = tuple(data["camera_offset"])
         return cls(**data)
 
 
@@ -111,11 +118,21 @@ class GazeModel:
             with tf.name_scope("inputs"):
                 self.le_img = tf.compat.v1.placeholder(
                     tf.float32,
-                    [None, self.cfg.eye_input_size[0], self.cfg.eye_input_size[1], self.cfg.channel],
+                    [
+                        None,
+                        self.cfg.eye_input_size[0],
+                        self.cfg.eye_input_size[1],
+                        self.cfg.channel,
+                    ],
                 )
                 self.le_fp = tf.compat.v1.placeholder(
                     tf.float32,
-                    [None, self.cfg.eye_input_size[0], self.cfg.eye_input_size[1], self.cfg.ef_dim],
+                    [
+                        None,
+                        self.cfg.eye_input_size[0],
+                        self.cfg.eye_input_size[1],
+                        self.cfg.ef_dim,
+                    ],
                 )
                 self.le_ang = tf.compat.v1.placeholder(tf.float32, [None, 2])
 
@@ -134,11 +151,21 @@ class GazeModel:
             with tf.name_scope("inputs"):
                 self.re_img = tf.compat.v1.placeholder(
                     tf.float32,
-                    [None, self.cfg.eye_input_size[0], self.cfg.eye_input_size[1], self.cfg.channel],
+                    [
+                        None,
+                        self.cfg.eye_input_size[0],
+                        self.cfg.eye_input_size[1],
+                        self.cfg.channel,
+                    ],
                 )
                 self.re_fp = tf.compat.v1.placeholder(
                     tf.float32,
-                    [None, self.cfg.eye_input_size[0], self.cfg.eye_input_size[1], self.cfg.ef_dim],
+                    [
+                        None,
+                        self.cfg.eye_input_size[0],
+                        self.cfg.eye_input_size[1],
+                        self.cfg.ef_dim,
+                    ],
                 )
                 self.re_ang = tf.compat.v1.placeholder(tf.float32, [None, 2])
 
@@ -211,7 +238,7 @@ class GazeModel:
 class GazeCorrector:
     """
     High-level gaze correction interface with database-backed user settings.
-    
+
     Takes FaceData from a FacePredictor and applies gaze correction.
     video_size is passed from outside via apply_correction.
     """
@@ -221,28 +248,50 @@ class GazeCorrector:
         config_path: str = "./model_managers/gaze_corrector_v1_01.yaml",
         db_path: str = "./user_settings.db",
         setting_name: str = "camera_default",
+        eye_movement_strength_min: float = 0.0,
+        eye_movement_strength_max: float = 3.0,
+        eye_movement_strength_override: float | None = None,
+        eye_movement_vertical_gain: float = 30.0,
+        eye_movement_horizontal_gain: float = 22.0,
+        eye_movement_vertical_max_delta: float = 20.0,
+        eye_movement_horizontal_max_delta: float = 16.0,
+        eye_movement_smoothing: float = 0.50,
+        eye_movement_downward_only: bool = False,
+        eye_movement_confidence_floor: float = 0.0,
+        eye_movement_delta_rate_limit: float | None = None,
     ):
         """
         Initialize gaze corrector.
-        
+
         Args:
             config_path: Path to YAML configuration file
             db_path: Path to SQLite database
             setting_name: Name of camera setting to load from database
+            eye_movement_strength_min: Minimum reading-assist strength multiplier
+            eye_movement_strength_max: Maximum reading-assist strength multiplier
+            eye_movement_strength_override: Optional startup strength override
+            eye_movement_vertical_gain: Vertical gain for pupil-based correction
+            eye_movement_horizontal_gain: Horizontal gain for pupil-based correction
+            eye_movement_vertical_max_delta: Max vertical angle delta from pupil motion
+            eye_movement_horizontal_max_delta: Max horizontal angle delta from pupil motion
+            eye_movement_smoothing: Temporal smoothing for pupil-based correction
+            eye_movement_downward_only: If True, only apply extra correction for downward gaze
+            eye_movement_confidence_floor: Minimum confidence before applying pupil boost
+            eye_movement_delta_rate_limit: Optional max change in delta angle per frame
         """
         self.logger = Logger("GazeCorrector")
-        
+
         # Load model configuration from YAML
         self.model_cfg = GazeModelConfig.from_yaml(config_path)
         self.logger.log(f"Loaded model config from: {config_path}")
-        
+
         # Initialize database
         self.db = UserSettingsDB(db_path)
         self.setting_name = setting_name
-        
+
         # Load camera settings from database or use defaults
         self.camera_settings = self._load_camera_settings()
-        
+
         # Initialize model
         self.model = GazeModel(self.model_cfg)
 
@@ -252,11 +301,62 @@ class GazeCorrector:
         # Last estimated eye position (for visualization)
         self.last_eye_position: list[float] = [0, 0, -60]
 
+        # Extra eye-movement compensation (pupil shift inside eye crops).
+        # This boosts correction when reading/downward eye movement is present.
+        self.eye_movement_enabled = True
+        self.eye_movement_strength_min = float(eye_movement_strength_min)
+        self.eye_movement_strength_max = float(eye_movement_strength_max)
+        if self.eye_movement_strength_max <= self.eye_movement_strength_min:
+            self.logger.log(
+                "Invalid read-assist range requested; falling back to 0.0-3.0"
+            )
+            self.eye_movement_strength_min = 0.0
+            self.eye_movement_strength_max = 3.0
+
+        startup_strength = (
+            self.camera_settings.eye_movement_strength
+            if eye_movement_strength_override is None
+            else eye_movement_strength_override
+        )
+        self.eye_movement_strength = float(
+            np.clip(
+                startup_strength,
+                self.eye_movement_strength_min,
+                self.eye_movement_strength_max,
+            )
+        )
+        self.eye_movement_vertical_gain = float(max(0.0, eye_movement_vertical_gain))
+        self.eye_movement_horizontal_gain = float(
+            max(0.0, eye_movement_horizontal_gain)
+        )
+        self.eye_movement_max_delta = (
+            float(max(1.0, eye_movement_vertical_max_delta)),
+            float(max(1.0, eye_movement_horizontal_max_delta)),
+        )  # (vertical, horizontal) deg
+        self.eye_movement_smoothing = float(np.clip(eye_movement_smoothing, 0.0, 0.95))
+        self.eye_movement_downward_only = bool(eye_movement_downward_only)
+        self.eye_movement_confidence_floor = float(
+            np.clip(eye_movement_confidence_floor, 0.0, 1.0)
+        )
+        self.eye_movement_delta_rate_limit = (
+            None
+            if eye_movement_delta_rate_limit is None
+            or eye_movement_delta_rate_limit <= 0
+            else float(eye_movement_delta_rate_limit)
+        )
+        self._smoothed_eye_delta = np.zeros(2, dtype=np.float32)
+
+        # Keep persisted value aligned with startup clip/override.
+        self.camera_settings.eye_movement_strength = self.eye_movement_strength
+        self.save_camera_settings()
+
     def _load_camera_settings(self) -> CameraUserSetting:
         """Load camera settings from database or return defaults."""
         saved = self.db.get_setting(self.setting_name)
         if saved:
-            self.logger.log(f"Loaded camera settings from database: {self.setting_name}")
+            self.logger.log(
+                f"Loaded camera settings from database: {self.setting_name}"
+            )
             return CameraUserSetting.from_dict(saved)
         else:
             self.logger.log("Using default camera settings")
@@ -291,7 +391,9 @@ class GazeCorrector:
         self.save_camera_settings()
         self.logger.log(f"Camera offset set to: ({x:.1f}, {y:.1f}, {z:.1f})")
 
-    def adjust_camera_offset(self, dx: float = 0, dy: float = 0, dz: float = 0) -> tuple[float, float, float]:
+    def adjust_camera_offset(
+        self, dx: float = 0, dy: float = 0, dz: float = 0
+    ) -> tuple[float, float, float]:
         """
         Adjust camera offset by delta values.
 
@@ -311,6 +413,31 @@ class GazeCorrector:
     def get_last_eye_position(self) -> list[float]:
         """Get the last estimated eye position [x, y, z] in cm."""
         return self.last_eye_position
+
+    def get_eye_movement_strength(self) -> float:
+        """Get current pupil-based correction strength multiplier."""
+        return self.eye_movement_strength
+
+    def get_eye_movement_strength_range(self) -> tuple[float, float]:
+        """Get valid [min, max] range for pupil-based correction strength."""
+        return (self.eye_movement_strength_min, self.eye_movement_strength_max)
+
+    def set_eye_movement_strength(self, strength: float) -> float:
+        """Set pupil-based correction strength multiplier."""
+        self.eye_movement_strength = float(
+            np.clip(
+                strength,
+                self.eye_movement_strength_min,
+                self.eye_movement_strength_max,
+            )
+        )
+        self.camera_settings.eye_movement_strength = self.eye_movement_strength
+        self.save_camera_settings()
+        return self.eye_movement_strength
+
+    def adjust_eye_movement_strength(self, delta: float) -> float:
+        """Adjust pupil-based correction strength multiplier."""
+        return self.set_eye_movement_strength(self.eye_movement_strength + delta)
 
     ############################################################################
     # Focal Length Adjustment API
@@ -369,8 +496,8 @@ class GazeCorrector:
     ############################################################################
 
     def estimate_gaze_angle(
-        self, 
-        le_center: tuple[float, float], 
+        self,
+        le_center: tuple[float, float],
         re_center: tuple[float, float],
         video_size: tuple[int, int],
     ) -> tuple[list[int], list[float]]:
@@ -421,17 +548,21 @@ class GazeCorrector:
 
         # Add camera offset angles
         a_v += math.degrees(
-            math.atan((eye_y - settings.camera_offset[1]) / (settings.camera_offset[2] - eye_z))
+            math.atan(
+                (eye_y - settings.camera_offset[1])
+                / (settings.camera_offset[2] - eye_z)
+            )
         )
         a_h += math.degrees(
-            math.atan((eye_x - settings.camera_offset[0]) / (settings.camera_offset[2] - eye_z))
+            math.atan(
+                (eye_x - settings.camera_offset[0])
+                / (settings.camera_offset[2] - eye_z)
+            )
         )
 
         return [int(a_v), int(a_h)], eye_position
 
-    def correct_eye(
-        self, eye_data, eye_side: str, angle: list[int]
-    ) -> np.ndarray:
+    def correct_eye(self, eye_data, eye_side: str, angle: list[int]) -> np.ndarray:
         """
         Apply gaze correction to a single eye.
 
@@ -447,9 +578,142 @@ class GazeCorrector:
             eye_side, eye_data.image, eye_data.anchor_map, angle
         )
         # Resize back to original size
-        return cv2.resize(result, (eye_data.original_size[1], eye_data.original_size[0]))
+        return cv2.resize(
+            result, (eye_data.original_size[1], eye_data.original_size[0])
+        )
 
-    def apply_correction(self, frame: np.ndarray, face_data, video_size: tuple[int, int]) -> np.ndarray:
+    def _estimate_pupil_offset(self, eye_data) -> tuple[float, float, float]:
+        """
+        Estimate pupil offset from eye crop.
+
+        Returns:
+            (x_offset, y_offset, confidence), where offsets are normalized to [-1, 1]
+            with positive y meaning pupil is lower in the eye image.
+        """
+        img = eye_data.image
+        if img is None or img.size == 0:
+            return (0.0, 0.0, 0.0)
+
+        if img.dtype != np.uint8:
+            img_u8 = np.clip(img * 255.0, 0, 255).astype(np.uint8)
+        else:
+            img_u8 = img
+
+        gray = cv2.cvtColor(img_u8, cv2.COLOR_BGR2GRAY)
+        h, w = gray.shape[:2]
+        if h < 6 or w < 6:
+            return (0.0, 0.0, 0.0)
+
+        gray = cv2.GaussianBlur(gray, (5, 5), 0)
+
+        # Keep the central eye region; this suppresses eyebrow/skin interference.
+        yy, xx = np.mgrid[0:h, 0:w]
+        cx_ref = (w - 1) * 0.5
+        cy_ref = (h - 1) * 0.5
+        nx = (xx - cx_ref) / max(1.0, w * 0.5)
+        ny = (yy - cy_ref) / max(1.0, h * 0.5)
+        central_mask = (nx * nx + (ny / 0.85) * (ny / 0.85)) <= 1.0
+
+        # Pupil/iris tends to be among darkest pixels in eye crop.
+        min_gray = float(np.min(gray))
+        median_gray = float(np.median(gray))
+        pct8 = float(np.percentile(gray, 8))
+        dyn_thresh = min_gray + 0.35 * (median_gray - min_gray)
+        dark_threshold = min(pct8, dyn_thresh)
+        dark_mask = (gray <= dark_threshold) & central_mask
+        count = int(np.count_nonzero(dark_mask))
+        min_count = max(18, int(h * w * 0.015))
+        if count < min_count:
+            return (0.0, 0.0, 0.0)
+
+        ys, xs = np.where(dark_mask)
+        weights = (255.0 - gray[ys, xs]).astype(np.float32)
+        weight_sum = float(np.sum(weights))
+        if weight_sum <= 1e-6:
+            return (0.0, 0.0, 0.0)
+
+        px = float(np.sum(xs * weights) / weight_sum)
+        py = float(np.sum(ys * weights) / weight_sum)
+
+        x_off = (px - cx_ref) / max(1.0, w * 0.5)
+        y_off = (py - cy_ref) / max(1.0, h * 0.5)
+        x_off = float(np.clip(x_off, -1.0, 1.0))
+        y_off = float(np.clip(y_off, -1.0, 1.0))
+
+        confidence = min(1.0, count / max(1.0, h * w * 0.09))
+        return (x_off, y_off, float(confidence))
+
+    def _estimate_eye_movement_delta_angle(self, le, re) -> list[float]:
+        """
+        Estimate additional correction angle from pupil motion.
+
+        Returns:
+            [delta_vertical_deg, delta_horizontal_deg]
+        """
+        if not self.eye_movement_enabled:
+            return [0.0, 0.0]
+
+        lx, ly, lc = self._estimate_pupil_offset(le)
+        rx, ry, rc = self._estimate_pupil_offset(re)
+        conf_sum = lc + rc
+        if conf_sum <= 1e-3:
+            # Decay toward zero when eyes are not confidently tracked.
+            self._smoothed_eye_delta *= self.eye_movement_smoothing
+            return [
+                float(self._smoothed_eye_delta[0]),
+                float(self._smoothed_eye_delta[1]),
+            ]
+
+        avg_x = (lx * lc + rx * rc) / conf_sum
+        avg_y = (ly * lc + ry * rc) / conf_sum
+
+        # Ignore tiny pupil jitter/bias around center to avoid constant micro-correction.
+        if abs(avg_x) < 0.06:
+            avg_x = 0.0
+        if abs(avg_y) < 0.08:
+            avg_y = 0.0
+
+        # Reading mode mostly needs downward-gaze compensation.
+        if self.eye_movement_downward_only and avg_y < 0.0:
+            avg_y = 0.0
+
+        # Positive y means pupil lower (reading/downward gaze) -> need stronger upward correction.
+        raw_v = -avg_y * self.eye_movement_vertical_gain * self.eye_movement_strength
+        raw_h = -avg_x * self.eye_movement_horizontal_gain * self.eye_movement_strength
+
+        raw_v = float(
+            np.clip(
+                raw_v, -self.eye_movement_max_delta[0], self.eye_movement_max_delta[0]
+            )
+        )
+        raw_h = float(
+            np.clip(
+                raw_h, -self.eye_movement_max_delta[1], self.eye_movement_max_delta[1]
+            )
+        )
+
+        # Confidence scaling plus temporal smoothing reduces jitter.
+        confidence = min(1.0, conf_sum * 0.80)
+        if confidence < self.eye_movement_confidence_floor:
+            raw = np.zeros(2, dtype=np.float32)
+        else:
+            raw = np.array([raw_v * confidence, raw_h * confidence], dtype=np.float32)
+
+        # Optional per-frame rate limit to avoid high-frequency jitter/warping artifacts.
+        if self.eye_movement_delta_rate_limit is not None:
+            step = self.eye_movement_delta_rate_limit
+            raw = self._smoothed_eye_delta + np.clip(
+                raw - self._smoothed_eye_delta, -step, step
+            )
+
+        keep = self.eye_movement_smoothing
+        self._smoothed_eye_delta = keep * self._smoothed_eye_delta + (1.0 - keep) * raw
+
+        return [float(self._smoothed_eye_delta[0]), float(self._smoothed_eye_delta[1])]
+
+    def apply_correction(
+        self, frame: np.ndarray, face_data, video_size: tuple[int, int]
+    ) -> np.ndarray:
         """
         Apply gaze correction to a frame using extracted face data.
 
@@ -470,6 +734,13 @@ class GazeCorrector:
         # Estimate gaze angle (video_size passed from outside)
         alpha, _ = self.estimate_gaze_angle(le.center, re.center, video_size)
 
+        # Add aggressive correction from intra-eye pupil movement.
+        delta = self._estimate_eye_movement_delta_angle(le, re)
+        alpha = [
+            int(np.clip(alpha[0] + delta[0], -35, 35)),
+            int(np.clip(alpha[1] + delta[1], -30, 30)),
+        ]
+
         # Correct both eyes
         le_corrected = self.correct_eye(le, "L", alpha)
         re_corrected = self.correct_eye(re, "R", alpha)
@@ -479,12 +750,16 @@ class GazeCorrector:
         frame[
             le.top_left[0] + pc[0] : le.top_left[0] + le.original_size[0] - pc[0],
             le.top_left[1] + pc[1] : le.top_left[1] + le.original_size[1] - pc[1],
-        ] = (le_corrected[pc[0] : -pc[0], pc[1] : -pc[1]] * 255)
+        ] = (
+            le_corrected[pc[0] : -pc[0], pc[1] : -pc[1]] * 255
+        )
 
         frame[
             re.top_left[0] + pc[0] : re.top_left[0] + re.original_size[0] - pc[0],
             re.top_left[1] + pc[1] : re.top_left[1] + re.original_size[1] - pc[1],
-        ] = (re_corrected[pc[0] : -pc[0], pc[1] : -pc[1]] * 255)
+        ] = (
+            re_corrected[pc[0] : -pc[0], pc[1] : -pc[1]] * 255
+        )
 
         return frame
 

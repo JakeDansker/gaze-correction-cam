@@ -29,15 +29,15 @@ class EyeLandmarks:
 class EyeData:
     """
     Contains all data needed for gaze correction model inference.
-    
+
     This is the output of eye extraction and input to gaze correction.
     """
 
-    image: np.ndarray              # Eye image normalized to [0, 1], shape (H, W, 3)
-    anchor_map: np.ndarray         # Feature point map, shape (H, W, ef_dim)
-    original_size: tuple[int, int] # (height, width) before resize
-    top_left: tuple[int, int]      # (row, col) position in original frame
-    center: tuple[float, float]    # Eye center (x, y) in original frame
+    image: np.ndarray  # Eye image normalized to [0, 1], shape (H, W, 3)
+    anchor_map: np.ndarray  # Feature point map, shape (H, W, ef_dim)
+    original_size: tuple[int, int]  # (height, width) before resize
+    top_left: tuple[int, int]  # (row, col) position in original frame
+    center: tuple[float, float]  # Eye center (x, y) in original frame
 
 
 @dataclass
@@ -79,6 +79,7 @@ class FacePredictor(ABC):
         self,
         frame: np.ndarray,
         config: EyeExtractionConfig,
+        detect_size: Optional[tuple[int, int]] = None,
     ) -> list[FaceData]:
         """
         Detect faces and extract eye data for gaze correction.
@@ -89,6 +90,8 @@ class FacePredictor(ABC):
         Args:
             frame: BGR video frame
             config: Eye extraction configuration
+            detect_size: Optional (width, height) for downscaled face detection.
+                Eye extraction is still done on the original frame.
 
         Returns:
             List of FaceData objects for each detected face
@@ -113,7 +116,9 @@ class DlibFacePredictor(FacePredictor):
     RIGHT_EYE_INDICES = [36, 37, 38, 39, 40, 41]  # Right eye from viewer's perspective
     LEFT_EYE_INDICES = [42, 43, 44, 45, 46, 47]  # Left eye from viewer's perspective
 
-    def __init__(self, predictor_path: str = "./lm_feat/shape_predictor_68_face_landmarks.dat"):
+    def __init__(
+        self, predictor_path: str = "./lm_feat/shape_predictor_68_face_landmarks.dat"
+    ):
         """
         Initialize dlib face predictor.
 
@@ -160,9 +165,7 @@ class DlibFacePredictor(FacePredictor):
         right_center = self._compute_eye_center(shape, 36, 39)
         right_eye = EyeLandmarks(points=right_eye_points, center=right_center)
 
-        return FaceLandmarks(
-            left_eye=left_eye, right_eye=right_eye, raw_shape=shape
-        )
+        return FaceLandmarks(left_eye=left_eye, right_eye=right_eye, raw_shape=shape)
 
     def _compute_eye_center(
         self, shape, left_corner_idx: int, right_corner_idx: int
@@ -179,12 +182,8 @@ class DlibFacePredictor(FacePredictor):
         config: EyeExtractionConfig,
     ) -> FaceData:
         """Extract eye regions for gaze correction."""
-        left_eye = self._extract_single_eye(
-            frame, landmarks.left_eye, "L", config
-        )
-        right_eye = self._extract_single_eye(
-            frame, landmarks.right_eye, "R", config
-        )
+        left_eye = self._extract_single_eye(frame, landmarks.left_eye, "L", config)
+        right_eye = self._extract_single_eye(frame, landmarks.right_eye, "R", config)
         return FaceData(left_eye=left_eye, right_eye=right_eye, landmarks=landmarks)
 
     def _extract_single_eye(
@@ -196,7 +195,7 @@ class DlibFacePredictor(FacePredictor):
     ) -> Optional[EyeData]:
         """
         Extract a single eye region and create anchor map.
-        
+
         Args:
             frame: BGR video frame
             eye_landmarks: Eye landmark points
@@ -271,24 +270,35 @@ class DlibFacePredictor(FacePredictor):
         self,
         frame: np.ndarray,
         config: EyeExtractionConfig,
+        detect_size: Optional[tuple[int, int]] = None,
     ) -> list[FaceData]:
         """Detect faces and extract eye data for gaze correction."""
         results: list[FaceData] = []
-        
-        # Detect faces on grayscale
+
+        # Detect faces on grayscale, optionally on a downscaled frame for speed.
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        faces = self._detect_faces(gray)
-        
+        detect_gray = gray
+        frame_scale = (1.0, 1.0)
+        if detect_size is not None:
+            detect_w = max(1, int(detect_size[0]))
+            detect_h = max(1, int(detect_size[1]))
+            full_h, full_w = gray.shape[:2]
+            if (detect_w, detect_h) != (full_w, full_h):
+                detect_gray = cv2.resize(gray, (detect_w, detect_h))
+                frame_scale = (full_w / detect_w, full_h / detect_h)
+
+        faces = self._detect_faces(detect_gray)
+
         for face in faces:
-            # Get landmarks (no scaling needed when using full frame)
-            landmarks = self._predict_landmarks(gray, face, (1.0, 1.0))
+            # Landmarks are always predicted on full-res gray frame.
+            landmarks = self._predict_landmarks(gray, face, frame_scale)
             if landmarks is None:
                 continue
-            
+
             # Extract eye data
             face_data = self._extract_eye_data(frame, landmarks, config)
             results.append(face_data)
-        
+
         return results
 
     def get_name(self) -> str:
@@ -352,7 +362,9 @@ class MediaPipeFacePredictor(FacePredictor):
         from time import time
 
         h, w = bgr_frame.shape[:2]
-        mp_image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=bgr_frame)
+        mp_image = self._mp.Image(
+            image_format=self._mp.ImageFormat.SRGB, data=bgr_frame
+        )
         timestamp_ms = int((time() - self._start_time) * 1000)
         result = self.landmarker.detect_for_video(mp_image, timestamp_ms)
 
@@ -388,8 +400,18 @@ class MediaPipeFacePredictor(FacePredictor):
             for i in self.LEFT_EYE_INDICES
         ]
         left_center = (
-            (landmarks[self.LEFT_EYE_CORNERS[0]].x + landmarks[self.LEFT_EYE_CORNERS[1]].x) * w / 2,
-            (landmarks[self.LEFT_EYE_CORNERS[0]].y + landmarks[self.LEFT_EYE_CORNERS[1]].y) * h / 2,
+            (
+                landmarks[self.LEFT_EYE_CORNERS[0]].x
+                + landmarks[self.LEFT_EYE_CORNERS[1]].x
+            )
+            * w
+            / 2,
+            (
+                landmarks[self.LEFT_EYE_CORNERS[0]].y
+                + landmarks[self.LEFT_EYE_CORNERS[1]].y
+            )
+            * h
+            / 2,
         )
         left_eye = EyeLandmarks(points=left_eye_points, center=left_center)
 
@@ -399,12 +421,24 @@ class MediaPipeFacePredictor(FacePredictor):
             for i in self.RIGHT_EYE_INDICES
         ]
         right_center = (
-            (landmarks[self.RIGHT_EYE_CORNERS[0]].x + landmarks[self.RIGHT_EYE_CORNERS[1]].x) * w / 2,
-            (landmarks[self.RIGHT_EYE_CORNERS[0]].y + landmarks[self.RIGHT_EYE_CORNERS[1]].y) * h / 2,
+            (
+                landmarks[self.RIGHT_EYE_CORNERS[0]].x
+                + landmarks[self.RIGHT_EYE_CORNERS[1]].x
+            )
+            * w
+            / 2,
+            (
+                landmarks[self.RIGHT_EYE_CORNERS[0]].y
+                + landmarks[self.RIGHT_EYE_CORNERS[1]].y
+            )
+            * h
+            / 2,
         )
         right_eye = EyeLandmarks(points=right_eye_points, center=right_center)
 
-        return FaceLandmarks(left_eye=left_eye, right_eye=right_eye, raw_shape=landmarks)
+        return FaceLandmarks(
+            left_eye=left_eye, right_eye=right_eye, raw_shape=landmarks
+        )
 
     def _extract_eye_data(
         self,
@@ -413,13 +447,42 @@ class MediaPipeFacePredictor(FacePredictor):
         config: EyeExtractionConfig,
     ) -> FaceData:
         """Extract eye regions for gaze correction."""
-        left_eye = self._extract_single_eye(
-            frame, landmarks.left_eye, "L", config
-        )
-        right_eye = self._extract_single_eye(
-            frame, landmarks.right_eye, "R", config
-        )
+        left_eye = self._extract_single_eye(frame, landmarks.left_eye, "L", config)
+        right_eye = self._extract_single_eye(frame, landmarks.right_eye, "R", config)
         return FaceData(left_eye=left_eye, right_eye=right_eye, landmarks=landmarks)
+
+    def _scale_face_landmarks(
+        self,
+        landmarks: FaceLandmarks,
+        x_scale: float,
+        y_scale: float,
+    ) -> FaceLandmarks:
+        """Scale landmark coordinates from detection frame back to original frame."""
+        left_eye = EyeLandmarks(
+            points=[
+                (int(pt[0] * x_scale), int(pt[1] * y_scale))
+                for pt in landmarks.left_eye.points
+            ],
+            center=(
+                landmarks.left_eye.center[0] * x_scale,
+                landmarks.left_eye.center[1] * y_scale,
+            ),
+        )
+        right_eye = EyeLandmarks(
+            points=[
+                (int(pt[0] * x_scale), int(pt[1] * y_scale))
+                for pt in landmarks.right_eye.points
+            ],
+            center=(
+                landmarks.right_eye.center[0] * x_scale,
+                landmarks.right_eye.center[1] * y_scale,
+            ),
+        )
+        return FaceLandmarks(
+            left_eye=left_eye,
+            right_eye=right_eye,
+            raw_shape=landmarks.raw_shape,
+        )
 
     def _extract_single_eye(
         self,
@@ -495,6 +558,7 @@ class MediaPipeFacePredictor(FacePredictor):
         self,
         frame: np.ndarray,
         config: EyeExtractionConfig,
+        detect_size: Optional[tuple[int, int]] = None,
     ) -> list[FaceData]:
         """
         Detect faces and extract eye data for gaze correction.
@@ -502,12 +566,30 @@ class MediaPipeFacePredictor(FacePredictor):
         Args:
             frame: BGR video frame
             config: Eye extraction configuration
+            detect_size: Optional (width, height) for downscaled face detection.
 
         Returns:
             List of FaceData objects for each detected face
         """
-        # Detect all face landmarks in a single call
-        all_face_landmarks = self._detect_landmarks(frame)
+        # Detect landmarks, optionally on a downscaled frame for speed.
+        detect_frame = frame
+        x_scale = 1.0
+        y_scale = 1.0
+        if detect_size is not None:
+            detect_w = max(1, int(detect_size[0]))
+            detect_h = max(1, int(detect_size[1]))
+            full_h, full_w = frame.shape[:2]
+            if (detect_w, detect_h) != (full_w, full_h):
+                detect_frame = cv2.resize(frame, (detect_w, detect_h))
+                x_scale = full_w / detect_w
+                y_scale = full_h / detect_h
+
+        all_face_landmarks = self._detect_landmarks(detect_frame)
+        if x_scale != 1.0 or y_scale != 1.0:
+            all_face_landmarks = [
+                self._scale_face_landmarks(lm, x_scale, y_scale)
+                for lm in all_face_landmarks
+            ]
 
         # Extract eye data for each detected face
         results: list[FaceData] = []

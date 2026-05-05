@@ -5,7 +5,22 @@ models/
 lm_feat.zip
 weights.zip
 
+# macOS metadata
+.DS_Store
+
+# Local IDE state; keep shareable PyCharm run configurations visible to Git
+.idea/*
+!.idea/runConfigurations/
+!.idea/runConfigurations/*.xml
+
 **/__pycache__/
+
+# Virtual environments
+.venv/
+venv/
 
 # User settings database
 user_settings.db
+
+# Local safety snapshots
+backups/
